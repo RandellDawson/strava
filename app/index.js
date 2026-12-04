@@ -47,6 +47,6 @@ app.get('/webhook', (req, res, next) => {
   next();
 });
 
-const listener = app.listen(process.env.PORT, () => {
+const listener = app.listen(process.env.PORT, '127.0.0.1', () => {
   console.log('App is listening on port ' + listener.address().port);
 });
