@@ -1,2 +1,5 @@
 node_modules
 .env
+# Python analysis caches
+__pycache__/
+*.py[cod]
