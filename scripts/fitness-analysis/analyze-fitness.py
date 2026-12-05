@@ -4,7 +4,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
-from datetime import date
+from datetime import date, timedelta
 import numpy as np
 
 REFERENCES = list(range(125, 191, 5))
@@ -140,10 +140,71 @@ def combined_models(rows):
                 reference_hr=ref, models=sorted(fits,key=lambda m:m['score']),
                 caveat='Day-weighted descriptive score, not calibrated BIC or significance; unclassified terrain only.')
 
-def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references=REFERENCES):
+def training_volume(summaries, day, history_start):
+    result = {}
+    for window in (3, 7, 14, 28, 42, 56):
+        first = day - timedelta(days=window)
+        totals = dict(run_miles=0., walk_miles=0., other_miles=0., run_minutes=0., walk_minutes=0., other_minutes=0.)
+        for a in summaries:
+            d = date.fromisoformat(a['start_date_local'][:10])
+            if not first <= d < day:
+                continue
+            name = a.get('name', '').lower().strip()
+            sport = a.get('sport_type', a.get('type', ''))
+            kind = ('walk' if sport in ('Walk','Hike') or name.startswith(('walk','hike','cool down walk'))
+                    else 'run' if sport in ('Run','TrailRun','VirtualRun') and 'walk' not in name and 'stairs' not in name
+                    else 'other')
+            totals[kind+'_miles'] += (a.get('distance') or 0)/1609.344
+            totals[kind+'_minutes'] += (a.get('moving_time') or 0)/60
+        result[str(window)] = dict(complete=first >= history_start, **totals)
+    return result
+
+def fixed_change(rows, cutoff):
+    # Compare common HR support on both sides; equal total weight per day.
+    before = [r for r in rows if r[0] < cutoff]
+    after = [r for r in rows if r[0] > cutoff]
+    if min(len({r[0] for r in before}), len({r[0] for r in after})) < 4:
+        return dict(status='insufficient days on either side')
+    lo = max(np.percentile([r[1] for r in group],10) for group in (before,after))
+    hi = min(np.percentile([r[1] for r in group],90) for group in (before,after))
+    rows = [r for r in before+after if lo <= r[1] <= hi]
+    days = sorted({r[0] for r in rows})
+    pre = [d for d in days if d < cutoff]
+    post = [d for d in days if d > cutoff]
+    if hi-lo < 5 or min(len(pre),len(post)) < 4:
+        return dict(status='insufficient common HR support')
+    x = np.array([(date.fromisoformat(r[0])-date.fromisoformat(cutoff)).days for r in rows],float)
+    h = np.array([r[1]-(lo+hi)/2 for r in rows])
+    y = np.log([r[2] for r in rows])
+    counts = Counter(r[0] for r in rows)
+    w = np.sqrt([1/counts[r[0]] for r in rows])
+    base = np.column_stack([np.ones(len(rows)),h])
+    designs = [('constant',base),('continuous_trend',np.column_stack([base,x])),
+               ('trend_plus_step',np.column_stack([base,x,x>0])),
+               ('separate_trends',np.column_stack([base,x,x>0,np.maximum(x,0)]))]
+    fits = []
+    for name, design in designs:
+        if np.linalg.matrix_rank(design*w[:,None]) < design.shape[1]:
+            continue
+        beta = np.linalg.lstsq(design*w[:,None],y*w,rcond=None)[0]
+        rss = float(np.sum(((y-design@beta)*w)**2))
+        slope = beta[2] if len(beta)>2 else 0.
+        step = beta[3] if len(beta)>3 else 0.
+        post_slope = slope+(beta[4] if len(beta)>4 else 0.)
+        fits.append(dict(model=name,score=float(len(days)*np.log(max(rss/len(days),1e-12))+len(beta)*np.log(len(days))),
+                         pre_change_pct=float(100*np.expm1(-x.min()*slope)),
+                         step_pct=float(100*np.expm1(step)),
+                         post_change_pct=float(100*np.expm1(x.max()*post_slope))))
+    return dict(status='exploratory', cutoff=cutoff, pre_days=len(pre), post_days=len(post),
+                last_pre=pre[-1], first_post=post[0], hr_support=[float(lo),float(hi)],
+                models=sorted(fits,key=lambda m:m['score']),
+                caveat='Step is extrapolated across any observation gap; descriptive, not causal or significant.')
+
+def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references=REFERENCES, cutoff=None):
     data = root / 'data'
     manifest = load(data / 'ranges' / f'{start}_{end}.json')
     summaries = [load(data / 'summaries' / f'{i}.json') for i in manifest['activityIds']]
+    history_start = date.fromisoformat(manifest['summaryFrom'])
     activities = []
     diagnostics = Counter()
     regression_rows = []
@@ -176,7 +237,7 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
                 if 0 < (date.fromisoformat(day)-date.fromisoformat(a['start_date_local'][:10])).days <= window)
         activities.append(dict(id=ident, date=day, name=detail.get('name', ''),
             miles=detail.get('distance', 0)/1609.344, average_hr=detail.get('average_heartrate'),
-            terrain=terrain, segments=len(rows), diagnostics=dict(counts), references=estimates, flags=flags, prior_activity_minutes=load_minutes))
+            terrain=terrain, segments=len(rows), diagnostics=dict(counts), references=estimates, flags=flags, prior_activity_minutes=load_minutes, training_volume=training_volume(summaries,date.fromisoformat(day),history_start)))
     activities.sort(key=lambda a: (a['date'], a['id']))
     trends = {}
     for ref in REFERENCES:
@@ -188,12 +249,13 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
         trends[str(ref)] = dict(points=points, **models(points))
     return dict(from_date=start, through=end, settings=dict(warmup_seconds=warmup,
         segment_seconds=duration, min_speed=min_speed, hr_tolerance=3, min_segments=3, references=references),
-        activities=activities, trends=trends, diagnostics=dict(diagnostics), combined=combined_models(regression_rows))
+        activities=activities, trends=trends, diagnostics=dict(diagnostics), combined=combined_models(regression_rows), comparison=fixed_change(regression_rows,cutoff) if cutoff else None, comparison_volume=training_volume(summaries,date.fromisoformat(cutoff),history_start) if cutoff else None)
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--from', dest='start', required=True, type=date.fromisoformat)
     parser.add_argument('--through', required=True, type=date.fromisoformat)
+    parser.add_argument('--comparison-date', type=date.fromisoformat)
     parser.add_argument('--hr-min', type=int, default=125)
     parser.add_argument('--hr-max', type=int, default=190)
     parser.add_argument('--hr-step', type=int, default=5)
@@ -205,9 +267,11 @@ def main():
         parser.error('invalid analysis settings')
     if not 100 <= args.hr_min <= args.hr_max <= 200 or args.hr_step < 1:
         parser.error('invalid HR reference range')
+    if args.comparison_date and not args.start < args.comparison_date < args.through:
+        parser.error('comparison date must be inside analysis range')
     os.umask(0o077)
     root = Path.home() / 'strava-fitness-analysis'
-    result = analyze(root, str(args.start), str(args.through), args.warmup, args.segment, args.min_speed, list(range(args.hr_min, args.hr_max+1, args.hr_step)))
+    result = analyze(root, str(args.start), str(args.through), args.warmup, args.segment, args.min_speed, list(range(args.hr_min, args.hr_max+1, args.hr_step)), str(args.comparison_date) if args.comparison_date else None)
     out = root / 'reports'
     out.mkdir(mode=0o700, exist_ok=True)
     if out.is_symlink() or out.stat().st_uid != os.getuid() or out.stat().st_mode & 0o077:
@@ -224,6 +288,9 @@ def main():
         if 'models' in trend:
             print('  Best:', trend['models'][0]['model'], 'delta BIC:', round(trend['delta_bic'], 2))
     print('Combined HR model:', json.dumps(result['combined']))
+    if result['comparison'] is not None:
+        print('Fixed comparison:', json.dumps(result['comparison']))
+        print('Prior training volume:', json.dumps(result['comparison_volume']))
     print('Report:', target)
 
 if __name__ == '__main__':
