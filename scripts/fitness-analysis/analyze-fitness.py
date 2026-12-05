@@ -1,6 +1,6 @@
 """Offline fitness analysis. No network access."""
 import argparse
-import csv
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -12,7 +12,8 @@ REFERENCES = [135, 140, 145, 150, 155, 160]
 def load(path):
     return json.loads(path.read_text())
 
-def segments(streams, warmup=600, duration=60, min_speed=1.8):
+def segments(streams, warmup=600, duration=60, min_speed=1.8, diagnostics=None):
+    counts = diagnostics if diagnostics is not None else Counter()
     keys = ['time', 'distance', 'heartrate', 'grade_smooth', 'moving']
     if any(k not in streams for k in keys):
         return [], 'missing required streams'
@@ -23,6 +24,16 @@ def segments(streams, warmup=600, duration=60, min_speed=1.8):
     if not np.all(np.isfinite(t)) or np.any(np.diff(t) <= 0):
         return [], 'invalid timestamps'
     cadence = np.asarray(streams.get('cadence', {}).get('data', []), dtype=float)
+    velocity = np.asarray(streams.get('velocity_smooth', {}).get('data', []), dtype=float)
+    # Ten-second distance checks tolerate repeated GPS samples but detect sustained stops.
+    left = np.searchsorted(t, t - 10)
+    span = t - t[left]
+    rolling_speed = np.divide(d - d[left], span, out=np.zeros_like(t), where=span > 0)
+    stopped = (span >= 8) & (rolling_speed < .5)
+    if len(velocity) == len(t):
+        stopped &= (velocity < .8) | ~np.isfinite(velocity)
+    gaps = np.r_[False, np.diff(t) > 5]
+    events = t[stopped | gaps]
     rows = []
     for start in np.arange(t[0] + warmup, t[-1] - duration + 1, duration):
         i, j = np.searchsorted(t, [start, start + duration])
@@ -31,23 +42,32 @@ def segments(streams, warmup=600, duration=60, min_speed=1.8):
         sl = slice(i, j + 1)
         dt = np.diff(t[sl])
         dd = np.diff(d[sl])
+        counts['candidate'] += 1
         if (t[j] - t[i] < duration * .9 or np.max(dt) > 5
                 or np.any(dd < 0) or not np.all(np.isfinite(dd))
-                or not np.all(np.isfinite(hr[sl])) or not np.all(np.isfinite(grade[sl]))
-                or not np.all(moving[sl] == 1)):
+                or not np.all(np.isfinite(hr[sl])) or not np.all(np.isfinite(grade[sl]))):
+            counts['invalid_samples_or_gap'] += 1
             continue
+        if np.any((events >= t[i] - 60) & (events <= t[j])):
+            counts['stop_or_post_pause'] += 1
+            continue
+        if not np.all(moving[sl] == 1):
+            counts['moving_flag_disagreement'] += 1
         speed = (d[j] - d[i]) / (t[j] - t[i])
         h = float(np.average(hr[i:j], weights=dt))
         g = float(np.average(grade[i:j], weights=dt)) / 100
         if not min_speed <= speed <= 6 or not 100 <= h <= 200 or abs(g) > .15:
+            counts['speed_hr_or_grade'] += 1
             continue
         if np.any((hr[sl] < 80) | (hr[sl] > 220)) or np.ptp(hr[sl]) > 20:
+            counts['hr_anomaly'] += 1
             continue
+        counts['accepted'] += 1
         # Minetti running energy cost approximation; flat equivalent speed.
         cost = 155.4*g**5 - 30.4*g**4 - 43.3*g**3 + 46.3*g**2 + 19.5*g + 3.6
         cad = float(np.median(cadence[sl])) if len(cadence) == len(t) else None
         rows.append(dict(start_seconds=float(start), hr=h, speed=float(speed),
-                         grade=g, adjusted_speed=float(speed * cost / 3.6), cadence=cad))
+                         grade=g, adjusted_speed=float(speed * cost / 3.6), cadence=cad if cad is not None and np.isfinite(cad) else None))
     return rows, None
 
 def reference_estimates(rows, tolerance=3, minimum=3):
@@ -86,16 +106,19 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8):
     manifest = load(data / 'ranges' / f'{start}_{end}.json')
     summaries = [load(data / 'summaries' / f'{i}.json') for i in manifest['activityIds']]
     activities = []
+    diagnostics = Counter()
     for ident in manifest['runIds']:
         detail = load(data / 'details' / f'{ident}.json')
         streams = load(data / 'streams' / f'{ident}.json')
-        rows, reason = segments(streams, warmup, duration, min_speed)
+        counts = Counter()
+        rows, reason = segments(streams, warmup, duration, min_speed, counts)
+        diagnostics.update(counts)
         estimates = reference_estimates(rows)
         day = detail['start_date_local'][:10]
         flags = []
         if reason: flags.append(reason)
         if not estimates: flags.append('insufficient comparable segments')
-        if detail.get('average_heartrate', 999) < 130:
+        if (detail.get('average_heartrate') or 999) < 130:
             flags.append('low average HR; inspect activity type or sensor')
         # Flag possible optical cadence lock, not a definitive sensor diagnosis.
         paired = [r for r in rows if r['cadence'] is not None and np.isfinite(r['cadence'])]
@@ -107,7 +130,7 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8):
                 if 0 < (date.fromisoformat(day)-date.fromisoformat(a['start_date_local'][:10])).days <= window)
         activities.append(dict(id=ident, date=day, name=detail.get('name', ''),
             miles=detail.get('distance', 0)/1609.344, average_hr=detail.get('average_heartrate'),
-            segments=len(rows), references=estimates, flags=flags, prior_activity_minutes=load_minutes))
+            segments=len(rows), diagnostics=dict(counts), references=estimates, flags=flags, prior_activity_minutes=load_minutes))
     activities.sort(key=lambda a: (a['date'], a['id']))
     trends = {}
     for ref in REFERENCES:
@@ -119,7 +142,7 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8):
         trends[str(ref)] = dict(points=points, **models(points))
     return dict(from_date=start, through=end, settings=dict(warmup_seconds=warmup,
         segment_seconds=duration, min_speed=min_speed, hr_tolerance=3, min_segments=3),
-        activities=activities, trends=trends)
+        activities=activities, trends=trends, diagnostics=dict(diagnostics))
 
 def main():
     parser = argparse.ArgumentParser()
@@ -144,6 +167,7 @@ def main():
         json.dump(result, f, indent=2, allow_nan=False)
     temp.replace(target)
     print('Activities:', len(result['activities']))
+    print('Segment diagnostics:', result['diagnostics'])
     for ref, trend in result['trends'].items():
         print(ref, 'bpm:', trend['n'], 'independent days;', trend['status'])
         if 'models' in trend:
