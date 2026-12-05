@@ -17,7 +17,17 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(len(rows),10)
         self.assertAlmostEqual(analysis.reference_estimates(rows)['145']['speed'],3)
         streams['moving']['data'][:] = 0
-        self.assertEqual(analysis.segments(streams)[0], [])
+        self.assertEqual(len(analysis.segments(streams)[0]), 10)
+        streams['distance']['data'][700:761] = 2100
+        streams['distance']['data'][761:] -= 180
+        rows, _ = analysis.segments(streams)
+        self.assertTrue(len(rows) < 10)
+        self.assertFalse(any(660 <= r['start_seconds'] <= 780 for r in rows))
+    def test_decline(self):
+        points = [(f'2026-11-{i+1:02}', 3.4 if i<6 else 3) for i in range(12)]
+        best = analysis.models(points)['models'][0]
+        self.assertEqual(best['model'], 'step')
+        self.assertLess(best['coefficients'][1], 0)
     def test_missing_hr(self):
         self.assertEqual(analysis.segments({})[0], [])
     def test_models(self):
