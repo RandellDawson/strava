@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import json
 import os
+import re
 from pathlib import Path
 from datetime import date, timedelta
 import numpy as np
@@ -140,20 +141,32 @@ def combined_models(rows):
                 reference_hr=ref, models=sorted(fits,key=lambda m:m['score']),
                 caveat='Day-weighted descriptive score, not calibrated BIC or significance; unclassified terrain only.')
 
+def activity_kind(a):
+    name = a.get('name', '').lower()
+    walk = bool(re.search(r'\bwalk(?:s|ing)?\b', name))
+    run = bool(re.search(r'\brun(?:s|ning)?\b', name))
+    if walk and run:
+        return 'mixed'
+    if re.search(r'\bhik(?:e|es|ing)\b', name):
+        return 'hike'
+    if walk:
+        return 'walk'
+    if re.search(r'\bstairs?\b', name):
+        return 'stairs'
+    if run or re.search(r'\b(easy|recovery|tempo|intervals?|marathon|jog|race|long)\b', name):
+        return 'run'
+    return 'unknown'
+
 def training_volume(summaries, day, history_start):
     result = {}
     for window in (3, 7, 14, 28, 42, 56):
         first = day - timedelta(days=window)
-        totals = dict(run_miles=0., walk_miles=0., other_miles=0., run_minutes=0., walk_minutes=0., other_minutes=0.)
+        totals = {kind+'_'+unit: 0. for kind in ('run','walk','hike','mixed','stairs','unknown') for unit in ('miles','minutes')}
         for a in summaries:
             d = date.fromisoformat(a['start_date_local'][:10])
             if not first <= d < day:
                 continue
-            name = a.get('name', '').lower().strip()
-            sport = a.get('sport_type', a.get('type', ''))
-            kind = ('walk' if sport in ('Walk','Hike') or name.startswith(('walk','hike','cool down walk'))
-                    else 'run' if sport in ('Run','TrailRun','VirtualRun') and 'walk' not in name and 'stairs' not in name
-                    else 'other')
+            kind = activity_kind(a)
             totals[kind+'_miles'] += (a.get('distance') or 0)/1609.344
             totals[kind+'_minutes'] += (a.get('moving_time') or 0)/60
         result[str(window)] = dict(complete=first >= history_start, **totals)
@@ -212,7 +225,8 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
         detail = load(data / 'details' / f'{ident}.json')
         streams = load(data / 'streams' / f'{ident}.json')
         counts = Counter()
-        rows, reason = segments(streams, warmup, duration, min_speed, counts)
+        kind = activity_kind(detail)
+        rows, reason = segments(streams, warmup, duration, min_speed, counts) if kind == 'run' else ([], 'excluded from running model: '+kind)
         diagnostics.update(counts)
         estimates = reference_estimates(rows, references=references)
         day = detail['start_date_local'][:10]
@@ -237,10 +251,10 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
                 if 0 < (date.fromisoformat(day)-date.fromisoformat(a['start_date_local'][:10])).days <= window)
         activities.append(dict(id=ident, date=day, name=detail.get('name', ''),
             miles=detail.get('distance', 0)/1609.344, average_hr=detail.get('average_heartrate'),
-            terrain=terrain, segments=len(rows), diagnostics=dict(counts), references=estimates, flags=flags, prior_activity_minutes=load_minutes, training_volume=training_volume(summaries,date.fromisoformat(day),history_start)))
+            kind=kind, terrain=terrain, segments=len(rows), diagnostics=dict(counts), references=estimates, flags=flags, prior_activity_minutes=load_minutes, training_volume=training_volume(summaries,date.fromisoformat(day),history_start)))
     activities.sort(key=lambda a: (a['date'], a['id']))
     trends = {}
-    for ref in REFERENCES:
+    for ref in references:
         grouped = {}
         for a in activities:
             if str(ref) in a['references'] and not any('cadence lock' in f or 'low average HR' in f for f in a['flags']):
@@ -282,6 +296,8 @@ def main():
         json.dump(result, f, indent=2, allow_nan=False)
     temp.replace(target)
     print('Activities:', len(result['activities']))
+    print('Activity classifications:', dict(Counter(a['kind'] for a in result['activities'])))
+    print('Unclassified titles:', sorted({a['name'] for a in result['activities'] if a['kind']=='unknown'}))
     print('Segment diagnostics:', result['diagnostics'])
     for ref, trend in result['trends'].items():
         print(ref, 'bpm:', trend['n'], 'independent days;', trend['status'])
