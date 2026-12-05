@@ -13,7 +13,7 @@ REFERENCES = list(range(125, 191, 5))
 def load(path):
     return json.loads(path.read_text())
 
-def segments(streams, warmup=600, duration=60, min_speed=1.8, diagnostics=None):
+def segments(streams, warmup=600, duration=60, min_speed=1.8, diagnostics=None, walking=False):
     counts = diagnostics if diagnostics is not None else Counter()
     keys = ['time', 'distance', 'heartrate', 'grade_smooth', 'moving']
     if any(k not in streams for k in keys):
@@ -57,7 +57,7 @@ def segments(streams, warmup=600, duration=60, min_speed=1.8, diagnostics=None):
         speed = (d[j] - d[i]) / (t[j] - t[i])
         h = float(np.average(hr[i:j], weights=dt))
         g = float(np.average(grade[i:j], weights=dt)) / 100
-        if not min_speed <= speed <= 6 or not 100 <= h <= 200 or abs(g) > .15:
+        if not min_speed <= speed <= 6 or not (70 if walking else 100) <= h <= 200 or abs(g) > .15:
             counts['speed_hr_or_grade'] += 1
             continue
         if np.any((hr[sl] < 80) | (hr[sl] > 220)) or np.ptp(hr[sl]) > 20:
@@ -66,6 +66,9 @@ def segments(streams, warmup=600, duration=60, min_speed=1.8, diagnostics=None):
         counts['accepted'] += 1
         # Minetti running energy cost approximation; flat equivalent speed.
         cost = 155.4*g**5 - 30.4*g**4 - 43.3*g**3 + 46.3*g**2 + 19.5*g + 3.6
+        if walking:
+            # Minetti walking cost polynomial, normalized to level walking.
+            cost = (280.5*g**5 - 58.7*g**4 - 76.8*g**3 + 51.9*g**2 + 19.6*g + 2.5) * 3.6/2.5
         cad = float(np.median(cadence[sl])) if len(cadence) == len(t) else None
         rows.append(dict(start_seconds=float(start), hr=h, speed=float(speed),
                          grade=g, adjusted_speed=float(speed * cost / 3.6), cadence=cad if cad is not None and np.isfinite(cad) else None))
@@ -221,6 +224,8 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
     activities = []
     diagnostics = Counter()
     regression_rows = []
+    pedestrian_rows = {'walk': [], 'hike': []}
+    pedestrian_activities = []
     for ident in manifest['runIds']:
         detail = load(data / 'details' / f'{ident}.json')
         streams = load(data / 'streams' / f'{ident}.json')
@@ -249,6 +254,19 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
         for window in (7, 14, 28):
             load_minutes[str(window)] = sum(a.get('moving_time', 0)/60 for a in summaries
                 if 0 < (date.fromisoformat(day)-date.fromisoformat(a['start_date_local'][:10])).days <= window)
+        if kind in pedestrian_rows:
+            ped, ped_reason = segments(streams, 300, duration, .6, walking=True)
+            # Restrict to near-level segments to reduce grade and terrain confounding.
+            level = [r for r in ped if abs(r['grade']) <= .03 and r['speed'] <= 2.2]
+            pedestrian_rows[kind].extend((day,r['hr'],r['adjusted_speed']) for r in level)
+            pedestrian_activities.append(dict(id=ident,date=day,name=detail.get('name',''),kind=kind,
+                segments=len(level), reason=ped_reason,
+                average_hr=detail.get('average_heartrate'),max_hr=detail.get('max_heartrate'),
+                miles=detail.get('distance',0)/1609.344,
+                minutes=detail.get('moving_time',0)/60,
+                elevation_gain_m=detail.get('total_elevation_gain'),
+                level_median_hr=float(np.median([r['hr'] for r in level])) if level else None,
+                level_median_speed=float(np.median([r['speed'] for r in level])) if level else None))
         hr_samples = np.asarray(streams.get('heartrate', {}).get('data', []), dtype=float)
         valid_hr = hr_samples[np.isfinite(hr_samples) & (hr_samples > 0)]
         stream_max_hr = float(np.max(valid_hr)) if len(valid_hr) else None
@@ -269,7 +287,7 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
         trends[str(ref)] = dict(points=points, **models(points))
     return dict(from_date=start, through=end, settings=dict(warmup_seconds=warmup,
         segment_seconds=duration, min_speed=min_speed, hr_tolerance=3, min_segments=3, references=references),
-        activities=activities, trends=trends, diagnostics=dict(diagnostics), combined=combined_models(regression_rows), comparison=fixed_change(regression_rows,cutoff) if cutoff else None, comparison_volume=training_volume(summaries,date.fromisoformat(cutoff),history_start) if cutoff else None)
+        activities=activities, pedestrian_activities=pedestrian_activities, pedestrian_models={kind: dict(combined=combined_models(rows), comparison=fixed_change(rows,cutoff) if cutoff else None) for kind,rows in pedestrian_rows.items()}, trends=trends, diagnostics=dict(diagnostics), combined=combined_models(regression_rows), comparison=fixed_change(regression_rows,cutoff) if cutoff else None, comparison_volume=training_volume(summaries,date.fromisoformat(cutoff),history_start) if cutoff else None)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -313,6 +331,11 @@ def main():
     if result['comparison'] is not None:
         print('Fixed comparison:', json.dumps(result['comparison']))
         print('Prior training volume:', json.dumps(result['comparison_volume']))
+    print('Walking and hiking models:', json.dumps(result['pedestrian_models']))
+    print('Walking and hiking activity observations:')
+    for a in result['pedestrian_activities']:
+        if not args.comparison_date or abs((date.fromisoformat(a['date'])-args.comparison_date).days)<=28:
+            print(json.dumps(a))
     print('Report:', target)
 
 if __name__ == '__main__':
