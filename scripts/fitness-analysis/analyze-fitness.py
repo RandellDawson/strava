@@ -60,7 +60,7 @@ def segments(streams, warmup=600, duration=60, min_speed=1.8, diagnostics=None, 
         if not min_speed <= speed <= 6 or not (70 if walking else 100) <= h <= 200 or abs(g) > .15:
             counts['speed_hr_or_grade'] += 1
             continue
-        if np.any((hr[sl] < 80) | (hr[sl] > 220)) or np.ptp(hr[sl]) > 20:
+        if np.any((hr[sl] < (60 if walking else 80)) | (hr[sl] > 220)) or np.ptp(hr[sl]) > 20:
             counts['hr_anomaly'] += 1
             continue
         counts['accepted'] += 1
@@ -216,9 +216,18 @@ def fixed_change(rows, cutoff):
                 models=sorted(fits,key=lambda m:m['score']),
                 caveat='Step is extrapolated across any observation gap; descriptive, not causal or significant.')
 
-def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references=REFERENCES, cutoff=None):
+def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references=REFERENCES, cutoff=None, cached_only=False):
     data = root / 'data'
-    manifest = load(data / 'ranges' / f'{start}_{end}.json')
+    if cached_only:
+        cached = [load(p) for p in (data / 'summaries').glob('*.json')]
+        history = min(a['start_date_local'][:10] for a in cached)
+        candidates = [a for a in cached if start <= a['start_date_local'][:10] <= end and (a.get('sport_type') or a.get('type')) in ('Run','TrailRun','VirtualRun')]
+        ids = [a['id'] for a in candidates if all((data / folder / f"{a['id']}.json").is_file() for folder in ('details','streams'))]
+        manifest = dict(activityIds=[a['id'] for a in cached], runIds=ids, summaryFrom=history)
+        coverage = dict(mode='cached_only', expected=len(candidates), available=len(ids), missing_ids=sorted(set(a['id'] for a in candidates)-set(ids)), history_verified=False)
+    else:
+        manifest = load(data / 'ranges' / f'{start}_{end}.json')
+        coverage = dict(mode='manifest', expected=len(manifest['runIds']), available=len(manifest['runIds']))
     summaries = [load(data / 'summaries' / f'{i}.json') for i in manifest['activityIds']]
     history_start = date.fromisoformat(manifest['summaryFrom'])
     activities = []
@@ -257,7 +266,9 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
         if kind in pedestrian_rows:
             ped, ped_reason = segments(streams, 300, duration, .6, walking=True)
             # Restrict to near-level segments to reduce grade and terrain confounding.
-            level = [r for r in ped if abs(r['grade']) <= .03 and r['speed'] <= 2.2]
+            fast = [r['start_seconds'] for r in ped if r['speed'] >= 2.5]
+            level = [r for r in ped if abs(r['grade']) <= .03 and r['speed'] <= 2.2
+                     and not any(0 <= r['start_seconds']-t <= 300 for t in fast)]
             pedestrian_rows[kind].extend((day,r['hr'],r['adjusted_speed']) for r in level)
             pedestrian_activities.append(dict(id=ident,date=day,name=detail.get('name',''),kind=kind,
                 segments=len(level), reason=ped_reason,
@@ -285,7 +296,7 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
                 grouped.setdefault(a['date'], []).append(a['references'][str(ref)]['speed'])
         points = [(d, float(np.median(v))) for d,v in sorted(grouped.items())]
         trends[str(ref)] = dict(points=points, **models(points))
-    return dict(from_date=start, through=end, settings=dict(warmup_seconds=warmup,
+    return dict(from_date=start, through=end, coverage=coverage, settings=dict(warmup_seconds=warmup,
         segment_seconds=duration, min_speed=min_speed, hr_tolerance=3, min_segments=3, references=references),
         activities=activities, pedestrian_activities=pedestrian_activities, pedestrian_models={kind: dict(combined=combined_models(rows), comparison=fixed_change(rows,cutoff) if cutoff else None) for kind,rows in pedestrian_rows.items()}, trends=trends, diagnostics=dict(diagnostics), combined=combined_models(regression_rows), comparison=fixed_change(regression_rows,cutoff) if cutoff else None, comparison_volume=training_volume(summaries,date.fromisoformat(cutoff),history_start) if cutoff else None)
 
@@ -293,6 +304,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--from', dest='start', required=True, type=date.fromisoformat)
     parser.add_argument('--through', required=True, type=date.fromisoformat)
+    parser.add_argument('--cached-only', action='store_true', help='Analyze local cache without completed manifest; coverage is provisional')
     parser.add_argument('--comparison-date', type=date.fromisoformat)
     parser.add_argument('--hr-min', type=int, default=125)
     parser.add_argument('--hr-max', type=int, default=190)
@@ -309,7 +321,7 @@ def main():
         parser.error('comparison date must be inside analysis range')
     os.umask(0o077)
     root = Path.home() / 'strava-fitness-analysis'
-    result = analyze(root, str(args.start), str(args.through), args.warmup, args.segment, args.min_speed, list(range(args.hr_min, args.hr_max+1, args.hr_step)), str(args.comparison_date) if args.comparison_date else None)
+    result = analyze(root, str(args.start), str(args.through), args.warmup, args.segment, args.min_speed, list(range(args.hr_min, args.hr_max+1, args.hr_step)), str(args.comparison_date) if args.comparison_date else None, args.cached_only)
     out = root / 'reports'
     out.mkdir(mode=0o700, exist_ok=True)
     if out.is_symlink() or out.stat().st_uid != os.getuid() or out.stat().st_mode & 0o077:
@@ -319,6 +331,7 @@ def main():
     with temp.open('x') as f:
         json.dump(result, f, indent=2, allow_nan=False)
     temp.replace(target)
+    print('Coverage:', json.dumps(result['coverage']))
     print('Activities:', len(result['activities']))
     print('Activity classifications:', dict(Counter(a['kind'] for a in result['activities'])))
     print('Unclassified titles:', sorted({a['name'] for a in result['activities'] if a['kind']=='unknown'}))
