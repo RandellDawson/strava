@@ -81,7 +81,7 @@ export function createApi({ auth = authorize, request = fetch, wait = sleep } = 
         await wait(1000 * 2 ** attempt);
         continue;
       }
-      if (!response.ok) throw new Error('Strava API HTTP ' + response.status + ' for ' + path);
+      if (!response.ok) throw Object.assign(new Error('Strava API HTTP ' + response.status + ' for ' + path), { status: response.status });
       return response.json();
     }
   };
@@ -115,20 +115,32 @@ export async function downloadActivities(options, { api = createApi(),
     ['Run', 'TrailRun', 'VirtualRun'].includes(a.sport_type || a.type) &&
     a.start_date_local.slice(0, 10) >= range.from);
   let completed = 0;
+  const unavailableStreams = [];
   for (const activity of runs) {
     const detail = join(data, 'details', activity.id + '.json');
     const streams = join(data, 'streams', activity.id + '.json');
     if (options.refresh || !(await cached(detail)))
       await save(detail, await api('activities/' + activity.id));
     if (options.refresh || !(await cached(streams))) {
-      await save(streams, await api('activities/' + activity.id + '/streams', {
+      try {
+        await save(streams, activity.manual === true ? { unavailable: 'manual' } : await api('activities/' + activity.id + '/streams', {
         keys: 'time,distance,velocity_smooth,heartrate,altitude,grade_smooth,cadence,moving,temp,watts',
         key_by_type: true
       }));
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        await save(streams, { unavailable: 'http_404' });
+      }
+    }
+    const streamData = await cached(streams);
+    if (streamData?.unavailable) {
+      unavailableStreams.push({ id: activity.id, reason: streamData.unavailable });
+      log('Streams unavailable for ' + activity.id + ': ' + streamData.unavailable);
     }
     log('Running activity ' + (++completed) + '/' + runs.length + ' cached');
   }
   const manifest = { ...range, activityIds: [...summaries.keys()], runIds: runs.map(a => a.id),
+    unavailableStreams,
     completedAt: new Date().toISOString() };
   await save(rangeFile, manifest);
   log('Download complete: ' + summaries.size + ' summaries, ' + runs.length + ' runs');
