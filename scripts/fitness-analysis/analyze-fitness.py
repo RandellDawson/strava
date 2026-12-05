@@ -7,7 +7,7 @@ from pathlib import Path
 from datetime import date
 import numpy as np
 
-REFERENCES = [135, 140, 145, 150, 155, 160]
+REFERENCES = list(range(125, 191, 5))
 
 def load(path):
     return json.loads(path.read_text())
@@ -70,9 +70,9 @@ def segments(streams, warmup=600, duration=60, min_speed=1.8, diagnostics=None):
                          grade=g, adjusted_speed=float(speed * cost / 3.6), cadence=cad if cad is not None and np.isfinite(cad) else None))
     return rows, None
 
-def reference_estimates(rows, tolerance=3, minimum=3):
+def reference_estimates(rows, tolerance=3, minimum=3, references=REFERENCES):
     result = {}
-    for ref in REFERENCES:
+    for ref in references:
         matched = [r['adjusted_speed'] for r in rows if abs(r['hr'] - ref) <= tolerance]
         if len(matched) >= minimum:
             result[str(ref)] = dict(speed=float(np.median(matched)), segments=len(matched))
@@ -101,19 +101,59 @@ def models(points):
                 delta_bic=float(ranked[1]['bic']-ranked[0]['bic']),
                 caveat='Model ranking is descriptive, not a significance test or proof of physiological change.')
 
-def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8):
+def combined_models(rows):
+    # Restrict to HR support shared by early and late halves, and weight each day equally.
+    days = sorted({r[0] for r in rows})
+    if len(days) < 8:
+        return dict(status='insufficient days', n=len(days))
+    middle = days[len(days)//2]
+    early = [r[1] for r in rows if r[0] < middle]
+    late = [r[1] for r in rows if r[0] >= middle]
+    lo = max(np.percentile(early, 10), np.percentile(late, 10))
+    hi = min(np.percentile(early, 90), np.percentile(late, 90))
+    if hi-lo < 5:
+        return dict(status='insufficient overlapping HR support', n=len(days))
+    rows = [r for r in rows if lo <= r[1] <= hi]
+    days = sorted({r[0] for r in rows})
+    n = len(days)
+    if n < 8:
+        return dict(status='insufficient overlapping days', n=n)
+    ref = float((lo+hi)/2)
+    x = np.array([(date.fromisoformat(r[0])-date.fromisoformat(days[0])).days for r in rows], float)
+    h = np.array([r[1]-ref for r in rows])
+    y = np.log([r[2] for r in rows])
+    counts = Counter(r[0] for r in rows)
+    w = np.sqrt([1/counts[r[0]] for r in rows])
+    base = np.column_stack([np.ones(len(rows)), h])
+    def fit(name, design, k, span=0, **extra):
+        beta = np.linalg.lstsq(design*w[:,None], y*w, rcond=None)[0]
+        rss = float(np.sum(((y-design@beta)*w)**2))
+        return dict(model=name, score=float(n*np.log(max(rss/n,1e-12))+k*np.log(n)),
+                    speed_change_pct=float(100*np.expm1(beta[-1]*span)) if span else 0., **extra)
+    fits = [fit('constant', base, 2), fit('gradual', np.column_stack([base,x]),3,float(x.max()))]
+    steps = []
+    for i in range(3,n-2):
+        cut = (date.fromisoformat(days[i])-date.fromisoformat(days[0])).days
+        steps.append(fit('step', np.column_stack([base,x>=cut]),4,1,between=days[i-1:i+1]))
+    fits.append(min(steps,key=lambda m:m['score']))
+    return dict(status='exploratory', n=n, segments=len(rows), hr_support=[float(lo),float(hi)],
+                reference_hr=ref, models=sorted(fits,key=lambda m:m['score']),
+                caveat='Day-weighted descriptive score, not calibrated BIC or significance; unclassified terrain only.')
+
+def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references=REFERENCES):
     data = root / 'data'
     manifest = load(data / 'ranges' / f'{start}_{end}.json')
     summaries = [load(data / 'summaries' / f'{i}.json') for i in manifest['activityIds']]
     activities = []
     diagnostics = Counter()
+    regression_rows = []
     for ident in manifest['runIds']:
         detail = load(data / 'details' / f'{ident}.json')
         streams = load(data / 'streams' / f'{ident}.json')
         counts = Counter()
         rows, reason = segments(streams, warmup, duration, min_speed, counts)
         diagnostics.update(counts)
-        estimates = reference_estimates(rows)
+        estimates = reference_estimates(rows, references=references)
         day = detail['start_date_local'][:10]
         flags = []
         if reason: flags.append(reason)
@@ -124,13 +164,19 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8):
         paired = [r for r in rows if r['cadence'] is not None and np.isfinite(r['cadence'])]
         if paired and sum(abs(r['hr'] - 2*r['cadence']) <= 5 for r in paired)/len(paired) >= .5:
             flags.append('possible cadence lock')
+        name = detail.get('name', '').lower()
+        terrain = ('stairs' if 'stairs' in name else 'downhill' if 'downhill' in name
+                   else 'trail' if detail.get('sport_type') == 'TrailRun' or any(k in name for k in ('trail', 'chuckwalla', 'rancho'))
+                   else 'mixed' if 'walk' in name or 'hike' in name else 'unclassified')
+        if terrain == 'unclassified' and not any('cadence lock' in f or 'low average HR' in f for f in flags):
+            regression_rows.extend((day, row['hr'], row['adjusted_speed']) for row in rows)
         load_minutes = {}
         for window in (7, 14, 28):
             load_minutes[str(window)] = sum(a.get('moving_time', 0)/60 for a in summaries
                 if 0 < (date.fromisoformat(day)-date.fromisoformat(a['start_date_local'][:10])).days <= window)
         activities.append(dict(id=ident, date=day, name=detail.get('name', ''),
             miles=detail.get('distance', 0)/1609.344, average_hr=detail.get('average_heartrate'),
-            segments=len(rows), diagnostics=dict(counts), references=estimates, flags=flags, prior_activity_minutes=load_minutes))
+            terrain=terrain, segments=len(rows), diagnostics=dict(counts), references=estimates, flags=flags, prior_activity_minutes=load_minutes))
     activities.sort(key=lambda a: (a['date'], a['id']))
     trends = {}
     for ref in REFERENCES:
@@ -141,22 +187,27 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8):
         points = [(d, float(np.median(v))) for d,v in sorted(grouped.items())]
         trends[str(ref)] = dict(points=points, **models(points))
     return dict(from_date=start, through=end, settings=dict(warmup_seconds=warmup,
-        segment_seconds=duration, min_speed=min_speed, hr_tolerance=3, min_segments=3),
-        activities=activities, trends=trends, diagnostics=dict(diagnostics))
+        segment_seconds=duration, min_speed=min_speed, hr_tolerance=3, min_segments=3, references=references),
+        activities=activities, trends=trends, diagnostics=dict(diagnostics), combined=combined_models(regression_rows))
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--from', dest='start', required=True, type=date.fromisoformat)
     parser.add_argument('--through', required=True, type=date.fromisoformat)
+    parser.add_argument('--hr-min', type=int, default=125)
+    parser.add_argument('--hr-max', type=int, default=190)
+    parser.add_argument('--hr-step', type=int, default=5)
     parser.add_argument('--warmup', type=int, default=600)
     parser.add_argument('--segment', type=int, default=60)
     parser.add_argument('--min-speed', type=float, default=1.8)
     args = parser.parse_args()
     if args.warmup < 0 or args.segment < 30 or not 0 < args.min_speed < 6 or args.start > args.through:
         parser.error('invalid analysis settings')
+    if not 100 <= args.hr_min <= args.hr_max <= 200 or args.hr_step < 1:
+        parser.error('invalid HR reference range')
     os.umask(0o077)
     root = Path.home() / 'strava-fitness-analysis'
-    result = analyze(root, str(args.start), str(args.through), args.warmup, args.segment, args.min_speed)
+    result = analyze(root, str(args.start), str(args.through), args.warmup, args.segment, args.min_speed, list(range(args.hr_min, args.hr_max+1, args.hr_step)))
     out = root / 'reports'
     out.mkdir(mode=0o700, exist_ok=True)
     if out.is_symlink() or out.stat().st_uid != os.getuid() or out.stat().st_mode & 0o077:
@@ -172,6 +223,7 @@ def main():
         print(ref, 'bpm:', trend['n'], 'independent days;', trend['status'])
         if 'models' in trend:
             print('  Best:', trend['models'][0]['model'], 'delta BIC:', round(trend['delta_bic'], 2))
+    print('Combined HR model:', json.dumps(result['combined']))
     print('Report:', target)
 
 if __name__ == '__main__':
