@@ -249,8 +249,14 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
         for window in (7, 14, 28):
             load_minutes[str(window)] = sum(a.get('moving_time', 0)/60 for a in summaries
                 if 0 < (date.fromisoformat(day)-date.fromisoformat(a['start_date_local'][:10])).days <= window)
+        hr_samples = np.asarray(streams.get('heartrate', {}).get('data', []), dtype=float)
+        valid_hr = hr_samples[np.isfinite(hr_samples) & (hr_samples > 0)]
+        stream_max_hr = float(np.max(valid_hr)) if len(valid_hr) else None
         activities.append(dict(id=ident, date=day, name=detail.get('name', ''),
             miles=detail.get('distance', 0)/1609.344, average_hr=detail.get('average_heartrate'),
+            max_hr=detail.get('max_heartrate') if detail.get('max_heartrate') is not None else stream_max_hr,
+            max_hr_source='strava' if detail.get('max_heartrate') is not None else 'stream' if stream_max_hr is not None else None,
+            stream_max_hr=stream_max_hr,
             kind=kind, terrain=terrain, segments=len(rows), diagnostics=dict(counts), references=estimates, flags=flags, prior_activity_minutes=load_minutes, training_volume=training_volume(summaries,date.fromisoformat(day),history_start)))
     activities.sort(key=lambda a: (a['date'], a['id']))
     trends = {}
