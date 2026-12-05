@@ -18,4 +18,19 @@ program.command('make-public')
   .argument('[num]', 'Number of activities to analyze')
   .action(makeActivitiesPublic);
 
-program.parse();
+program.command('fitness-download')
+  .description('Download private activity data for fitness analysis')
+  .option('--month <month>', 'Calendar month YYYY-MM')
+  .option('--from <date>', 'First date YYYY-MM-DD')
+  .option('--through <date>', 'Last date YYYY-MM-DD inclusive')
+  .option('--days <number>', 'Trailing days including today (default 31)')
+  .option('--refresh', 'Redownload cached details and streams')
+  .action(async options => {
+    const { downloadActivities } = await import('../scripts/fitness-analysis/download-activities.js');
+    await downloadActivities(options);
+  });
+
+program.parseAsync().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
