@@ -35,5 +35,11 @@
   },
   "allowScripts": {
     "puppeteer@25.18.1": true
+  },
+  "overrides": {
+    "mocha": {
+      "glob": "14.0.6",
+      "minimatch": "11.0.10"
+    }
   }
 }
