@@ -1,3 +1,4 @@
+import { stravaId } from './strava-id.js';
 import puppeteer from 'puppeteer';
 import { constants, authorize, getActivities } from './index.js';
 
@@ -38,11 +39,12 @@ const getNonPublicActivities = async (num) => {
   const activities = data.map(({
     name,
     id,
+    id_str,
     start_date,
     visibility
   }) => {
     const localDateTime = new Date(start_date).toLocaleString();
-    return { id, name, localDateTime, visibility };
+    return { id: stravaId({ id, id_str }), name, localDateTime, visibility };
   });
   const nonPublicActivities = activities.filter(({ visibility }) => visibility === 'only_me');
   return nonPublicActivities;

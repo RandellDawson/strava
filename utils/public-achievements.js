@@ -1,5 +1,9 @@
+import { normalizeStravaId } from './strava-id.js';
 import { readFile, stat } from 'node:fs/promises';
 
+function validStravaId(value) {
+  try { normalizeStravaId(value); return true; } catch { return false; }
+}
 const defaultDataUrl = new URL('../data/running-achievements.json', import.meta.url);
 
 function achievementsDataPath() {
@@ -20,7 +24,7 @@ export function validateAchievements(data) {
     ids.add(item.id);
     if (typeof item.title !== 'string' || !item.title.trim() || !Array.isArray(item.categories) || !item.categories.length || !item.categories.every(c => typeof c === 'string' && /^[a-z0-9-]+$/.test(c))) throw new Error('Invalid achievement title or categories');
     if (item.date != null && (typeof item.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(item.date))) throw new Error('Invalid date');
-    if (item.stravaActivityId != null && !/^\d+$/.test(String(item.stravaActivityId))) throw new Error('Invalid Strava activity ID');
+    if (item.stravaActivityId != null && !validStravaId(item.stravaActivityId)) throw new Error('Invalid Strava activity ID');
     if (item.athlinksUrl && (!/^https:\/\//.test(item.athlinksUrl) || new URL(item.athlinksUrl).hostname !== 'www.athlinks.com' && new URL(item.athlinksUrl).hostname !== 'athlinks.com')) throw new Error('Invalid Athlinks URL');
     if (item.placement != null) {
       if (typeof item.placement !== 'object' || Array.isArray(item.placement)) throw new Error('Invalid placement');
@@ -43,7 +47,7 @@ export function validateAchievements(data) {
           typeof race.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(race.date) ||
           typeof race.finishTime !== 'string' || !/^(?:\d+:)?[0-5]?\d:[0-5]\d$/.test(race.finishTime)) throw new Error('Invalid race details');
       if (!['competitor','official-pacer'].includes(race.role) || (race.pacing != null && (race.role !== 'official-pacer' || typeof race.pacing !== 'object' || typeof race.pacing.targetTime !== 'string' || !/^(?:\d+:)?[0-5]?\d:[0-5]\d$/.test(race.pacing.targetTime)))) throw new Error('Invalid race role or pacing');
-      if (race.stravaActivityId != null && !/^\d+$/.test(String(race.stravaActivityId))) throw new Error('Invalid race Strava ID');
+      if (race.stravaActivityId != null && !validStravaId(race.stravaActivityId)) throw new Error('Invalid race Strava ID');
       if (race.stravaEmbedToken != null && (typeof race.stravaEmbedToken !== 'string' || !/^[A-Za-z0-9_-]{10,256}$/.test(race.stravaEmbedToken) || race.stravaActivityId == null)) throw new Error('Invalid race Strava embed token');
       if (!race.placement || !['overall','gender','ageGroup'].every(k => validPlacement(race.placement[k]))) throw new Error('Invalid race placement');
     }

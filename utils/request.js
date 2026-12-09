@@ -1,3 +1,4 @@
+import { parseStravaJson } from './strava-id.js';
 import fetch from 'node-fetch';
 
 const request = async ({ method, url, headers, body }) => {
@@ -20,7 +21,7 @@ const request = async ({ method, url, headers, body }) => {
   const text = await response.text();
 
   try {
-    data = text ? JSON.parse(text) : {};
+    data = text ? parseStravaJson(text) : {};
   } catch {
     data = { raw: text };
   }
