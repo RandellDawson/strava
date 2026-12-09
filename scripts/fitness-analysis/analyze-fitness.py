@@ -13,6 +13,16 @@ REFERENCES = list(range(125, 191, 5))
 def load(path):
     return json.loads(path.read_text())
 
+def normalize_id(value):
+    if type(value) is int:
+        value = str(value)
+    if not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]{0,18}', value) or int(value) > 9223372036854775807:
+        raise ValueError('Invalid Strava identifier')
+    return value
+
+def activity_id(activity):
+    return normalize_id(activity.get('id_str') if activity.get('id_str') is not None else activity['id'])
+
 def segments(streams, warmup=600, duration=60, min_speed=1.8, diagnostics=None, walking=False):
     counts = diagnostics if diagnostics is not None else Counter()
     keys = ['time', 'distance', 'heartrate', 'grade_smooth', 'moving']
@@ -220,14 +230,17 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
     data = root / 'data'
     if cached_only:
         cached = [load(p) for p in (data / 'summaries').glob('*.json')]
+        cached = [dict(a, id=activity_id(a)) for a in cached]
         history = min(a['start_date_local'][:10] for a in cached)
         candidates = [a for a in cached if start <= a['start_date_local'][:10] <= end and (a.get('sport_type') or a.get('type')) in ('Run','TrailRun','VirtualRun')]
         ids = [a['id'] for a in candidates if all((data / folder / f"{a['id']}.json").is_file() for folder in ('details','streams'))]
         manifest = dict(activityIds=[a['id'] for a in cached], runIds=ids, summaryFrom=history)
-        coverage = dict(mode='cached_only', expected=len(candidates), available=len(ids), missing_ids=sorted(set(a['id'] for a in candidates)-set(ids)), history_verified=False)
+        coverage = dict(mode='cached_only', expected=len(candidates), available=len(ids), missing_ids=sorted(set(a['id'] for a in candidates)-set(ids), key=int), history_verified=False)
     else:
         manifest = load(data / 'ranges' / f'{start}_{end}.json')
         coverage = dict(mode='manifest', expected=len(manifest['runIds']), available=len(manifest['runIds']))
+    for key in ('activityIds', 'runIds'):
+        manifest[key] = list(dict.fromkeys(normalize_id(i) for i in manifest[key]))
     summaries = [load(data / 'summaries' / f'{i}.json') for i in manifest['activityIds']]
     history_start = date.fromisoformat(manifest['summaryFrom'])
     activities = []
@@ -287,7 +300,7 @@ def analyze(root, start, end, warmup=600, duration=60, min_speed=1.8, references
             max_hr_source='strava' if detail.get('max_heartrate') is not None else 'stream' if stream_max_hr is not None else None,
             stream_max_hr=stream_max_hr,
             kind=kind, terrain=terrain, segments=len(rows), diagnostics=dict(counts), references=estimates, flags=flags, prior_activity_minutes=load_minutes, training_volume=training_volume(summaries,date.fromisoformat(day),history_start)))
-    activities.sort(key=lambda a: (a['date'], a['id']))
+    activities.sort(key=lambda a: (a['date'], int(a['id'])))
     trends = {}
     for ref in references:
         grouped = {}
