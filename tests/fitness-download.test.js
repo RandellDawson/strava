@@ -28,7 +28,7 @@ suite('Fitness downloader', () => {
       const options = { month: '2020-01' };
       const first = await downloadActivities(options, { root, api, log: () => {} });
       assert.equal(first.activityIds.length, 201);
-      assert.deepEqual(first.runIds, [201]);
+      assert.deepEqual(first.runIds, ['201']);
       assert.equal((await stat(join(root, 'data', 'streams', '201.json'))).mode & 0o777, 0o600);
       calls.length = 0;
       await downloadActivities(options, { root, api, log: () => {} });

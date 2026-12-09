@@ -1,3 +1,4 @@
+import { normalizeStravaId } from './strava-id.js';
 import {
   constants,
   authorize,
@@ -8,6 +9,7 @@ import {
 } from './index.js';
 
 const renameNewActivity = async (id) => {
+  id = normalizeStravaId(id);
   const accessToken = await authorize();
   const activity = await getActivityDetails(id, accessToken);
 

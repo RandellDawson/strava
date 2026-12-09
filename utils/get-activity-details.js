@@ -1,8 +1,10 @@
+import { normalizeStravaId, stravaId } from './strava-id.js';
 import { constants, request } from './index.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const getActivityDetails = async (id, accessToken) => {
+  id = normalizeStravaId(id);
   const maxAttempts = 6;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -15,7 +17,7 @@ const getActivityDetails = async (id, accessToken) => {
         }
       });
 
-      if (data?.id) {
+      if (data && stravaId(data) === id) {
         return data;
       }
 

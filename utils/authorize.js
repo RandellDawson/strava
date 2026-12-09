@@ -1,3 +1,4 @@
+import { parseStravaJson } from './strava-id.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import constants from './constants.js';
@@ -43,7 +44,7 @@ const authorize = createAuthorize({
       signal: AbortSignal.timeout(20000)
     });
     if (!response.ok) throw new Error('Strava OAuth request failed: HTTP ' + response.status);
-    return response.json();
+    return parseStravaJson(await response.text());
   }
 });
 

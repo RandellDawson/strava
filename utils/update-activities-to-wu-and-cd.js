@@ -1,3 +1,4 @@
+import { stravaId } from './strava-id.js';
 
 import { constants, authorize, request, getActivities } from './index.js';
 
@@ -35,10 +36,11 @@ const getStarredActivities = async (num = 200) => {
   const activities = data.map(({
     name,
     id,
+    id_str,
     start_date
   }) => {
     const localDateTime = new Date(start_date).toLocaleString();
-    return { id, name, localDateTime };
+    return { id: stravaId({ id, id_str }), name, localDateTime };
   });
   const warmupsAndCooldowns = activities.filter(({ name }) => name.endsWith('**'));
   return warmupsAndCooldowns;

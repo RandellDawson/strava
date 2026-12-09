@@ -4,6 +4,8 @@ import { mkdir, lstat, readFile, writeFile, rename, unlink } from 'node:fs/promi
 import { randomUUID } from 'node:crypto';
 import authorize from '../../utils/authorize.js';
 
+import { parseStravaJson, stravaId } from '../../utils/strava-id.js';
+
 const day = 86400000;
 const zone = 'America/Denver';
 const localDate = date => new Intl.DateTimeFormat('en-CA', {
@@ -82,7 +84,7 @@ export function createApi({ auth = authorize, request = fetch, wait = sleep } = 
         continue;
       }
       if (!response.ok) throw new Error('Strava API HTTP ' + response.status + ' for ' + path);
-      return response.json();
+      return parseStravaJson(await response.text());
     }
   };
 }
@@ -104,9 +106,10 @@ export async function downloadActivities(options, { api = createApi(),
     for (const activity of batch) {
       const date = activity.start_date_local?.slice(0, 10);
       if (!date || date < range.summaryFrom || date > range.through) continue;
-      if (!Number.isSafeInteger(activity.id) || activity.id <= 0) throw new Error('Invalid activity ID');
-      summaries.set(activity.id, activity);
-      await save(join(data, 'summaries', activity.id + '.json'), activity);
+      const id = stravaId(activity);
+      const normalized = { ...activity, id, id_str: id };
+      summaries.set(id, normalized);
+      await save(join(data, 'summaries', id + '.json'), normalized);
     }
     log('Summary page ' + page + ': ' + summaries.size + ' activities retained');
     if (batch.length < 200) break;
