@@ -1,7 +1,7 @@
 import { normalizeStravaId } from './strava-id.js';
 import { constants, renameNewActivity } from './index.js';
 
-const processEvent = async (req, res) => {
+export const createProcessEvent = ({ rename = renameNewActivity, subscriptionId = constants.SUBSCRIPTION_ID } = {}) => async (req, res) => {
   console.log('webhook event received!', req.query, req.body);
 
   const {
@@ -21,11 +21,11 @@ const processEvent = async (req, res) => {
   if (
     aspectType === 'create' &&
     eventType === 'activity' &&
-    String(subscriptionID) === constants.SUBSCRIPTION_ID &&
+    String(subscriptionID) === subscriptionId &&
     activityID
   ) {
     try {
-      await renameNewActivity(normalizeStravaId(activityID));
+      await rename(normalizeStravaId(activityID));
     } catch (error) {
       console.error(
         `Failed to rename new activity ${activityID}:`,
@@ -37,4 +37,4 @@ const processEvent = async (req, res) => {
   }
 };
 
-export default processEvent;
+export default createProcessEvent();
