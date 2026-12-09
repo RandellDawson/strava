@@ -1,3 +1,4 @@
+import { normalizeStravaId } from './strava-id.js';
 import { constants, renameNewActivity } from './index.js';
 
 const processEvent = async (req, res) => {
@@ -24,7 +25,7 @@ const processEvent = async (req, res) => {
     activityID
   ) {
     try {
-      await renameNewActivity(activityID);
+      await renameNewActivity(normalizeStravaId(activityID));
     } catch (error) {
       console.error(
         `Failed to rename new activity ${activityID}:`,

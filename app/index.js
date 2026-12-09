@@ -1,3 +1,4 @@
+import { parseStravaJson } from '../utils/strava-id.js';
 import express from 'express';
 import bodyParser from 'body-parser';
 import cors from 'cors';
@@ -7,7 +8,7 @@ import { loadPublicAchievements } from '../utils/public-achievements.js';
 const app = express();
 app.use(cors({ optionsSuccessStatus: 200 }));
 app.use(express.static('app/public'));
-app.use(bodyParser.json());
+// Parse the original webhook bytes before any integer can be rounded.
 
 // Public, read-only achievements feed. No Strava credentials or private activity data.
 app.get('/api/achievements', async (_req, res) => {
@@ -26,7 +27,14 @@ app.get("/", function (req, res) {
   res.sendFile(__dirname + '/views/index.html');
 });
 
-app.post('/webhook', processEvent);
+app.post('/webhook', bodyParser.text({ type: 'application/json' }), (req, res, next) => {
+  try {
+    req.body = parseStravaJson(req.body);
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body))
+      return res.sendStatus(400);
+  } catch { return res.sendStatus(400); }
+  next();
+}, processEvent);
 
 app.get('/webhook', (req, res, next) => {
   console.log('Webhook GET Request')
