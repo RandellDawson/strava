@@ -7,6 +7,13 @@ analysis = module_from_spec(spec)
 spec.loader.exec_module(analysis)
 
 class AnalysisTests(unittest.TestCase):
+    def test_activity_identifiers(self):
+        ids = [9007199254740992, '9007199254740993', 9223372036854775807]
+        self.assertEqual([analysis.normalize_id(i) for i in ids], [str(i) for i in ids])
+        self.assertEqual(analysis.activity_id({'id': 1, 'id_str': '9007199254740993'}), '9007199254740993')
+        for invalid in (True, 0, -1, 1.0, '01', '9223372036854775808'):
+            with self.assertRaises(ValueError):
+                analysis.normalize_id(invalid)
     def test_flat_running(self):
         t = np.arange(1201)
         streams = {k: {'data': v} for k,v in dict(time=t, distance=t*3,
